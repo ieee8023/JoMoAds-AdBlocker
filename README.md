@@ -2,6 +2,8 @@
 
 Android ad blocker that filters DNS through a local VPN. No root, no traffic leaves your phone except normal DNS lookups to 1.1.1.1.
 
+<img src="docs/screenshot.png" alt="JoMoAd AdBlocker blocklist screen" width="300">
+
 - Blocks ads, trackers and malware using [HaGeZi blocklists](https://github.com/hagezi/dns-blocklists)
 - Lists update weekly; see what was blocked in the **Blocked** tab
 - Reconnects on its own if it stops
