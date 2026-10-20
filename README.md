@@ -1,6 +1,6 @@
 # JoMoAd AdBlocker
 
-Android ad blocker that filters DNS through a local VPN. No root, no traffic leaves your phone except normal DNS lookups to 1.1.1.1.
+Android ad blocker that filters DNS through a local VPN. No root, no traffic leaves your phone except normal DNS lookups to your network's own DNS server (falling back to 1.1.1.1).
 
 <img src="docs/screenshot.png" alt="JoMoAd AdBlocker blocklist screen" width="300">
 

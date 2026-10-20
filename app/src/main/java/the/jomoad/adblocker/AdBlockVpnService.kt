@@ -11,7 +11,6 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.InetAddress
 import java.util.concurrent.Executors
 
 /**
@@ -32,7 +31,6 @@ class AdBlockVpnService : VpnService() {
 
         private const val VPN_ADDRESS = "10.0.0.2"
         private const val VPN_DNS = "10.0.0.1"
-        private const val UPSTREAM_DNS = "1.1.1.1"
 
         private const val RETRY_DELAY_MS = 3_000L
         private const val MAX_FAILURES = 5
@@ -79,8 +77,13 @@ class AdBlockVpnService : VpnService() {
 
     private val main = Handler(Looper.getMainLooper())
     private val pool = Executors.newFixedThreadPool(8)
-    private val upstream = InetAddress.getByName(UPSTREAM_DNS)
+    private lateinit var upstream: UpstreamDns
     private var tun: ParcelFileDescriptor? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        upstream = UpstreamDns(this).also { it.start() }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -119,6 +122,7 @@ class AdBlockVpnService : VpnService() {
         main.removeCallbacksAndMessages(null)
         disconnect()
         ActiveBlocklist.clear()
+        upstream.stop()
         pool.shutdownNow()
     }
 
@@ -237,19 +241,24 @@ class AdBlockVpnService : VpnService() {
         return forward(query)
     }
 
+    /** Tries the current network's DNS servers in order, then the fallback. */
     private fun forward(query: ByteArray): ByteArray? {
-        return try {
-            DatagramSocket().use { socket ->
-                protect(socket)
-                socket.soTimeout = 4000
-                socket.send(DatagramPacket(query, query.size, upstream, 53))
-                val resp = ByteArray(4096)
-                val p = DatagramPacket(resp, resp.size)
-                socket.receive(p)
-                resp.copyOf(p.length)
+        for (server in upstream.servers) {
+            try {
+                DatagramSocket().use { socket ->
+                    protect(socket)
+                    server.network?.bindSocket(socket)
+                    socket.soTimeout = 2000
+                    socket.send(DatagramPacket(query, query.size, server.address, 53))
+                    val resp = ByteArray(4096)
+                    val p = DatagramPacket(resp, resp.size)
+                    socket.receive(p)
+                    return resp.copyOf(p.length)
+                }
+            } catch (_: Exception) {
+                // Try the next server
             }
-        } catch (_: Exception) {
-            null
         }
+        return null
     }
 }
