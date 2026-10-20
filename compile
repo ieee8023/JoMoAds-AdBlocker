@@ -14,6 +14,6 @@ code=$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' app/build.gradle.kts)
 ./gradlew clean assembleRelease
 
 mkdir -p dist
-out="dist/JoMoAd-AdBlocker-v${version}-${code}.apk"
+out="dist/JoMoAds-AdBlocker-v${version}-${code}.apk"
 cp app/build/outputs/apk/release/app-release.apk "$out"
 echo "Built $out"
