@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Single-color version for Android 13+ themed icons: shield with the "no" sign cut out -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M54,27 L78,35 L78,53 C78,68 67.5,79 54,84 C40.5,79 30,68 30,53 L30,35 Z
+            M54,39.15 a14.85,14.85 0 1,1 0,29.7 a14.85,14.85 0 1,1 0,-29.7 Z
+            M54,43.65 a10.35,10.35 0 1,1 0,20.7 a10.35,10.35 0 1,1 0,-20.7 Z
+            M49.09,45.91 L62.09,58.91 L58.91,62.09 L45.91,49.09 Z" />
+</vector>

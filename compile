@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Build a signed production APK into dist/ named with the app version.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+if [ ! -f keystore.properties ]; then
+    echo "keystore.properties not found; can't sign a release build." >&2
+    exit 1
+fi
+
+version=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts)
+code=$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' app/build.gradle.kts)
+
+./gradlew clean assembleRelease
+
+mkdir -p dist
+out="dist/JoMoAd-AdBlocker-v${version}-${code}.apk"
+cp app/build/outputs/apk/release/app-release.apk "$out"
+echo "Built $out"
