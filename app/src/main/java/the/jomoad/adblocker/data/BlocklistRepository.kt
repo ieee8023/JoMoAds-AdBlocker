@@ -24,6 +24,8 @@ object BlocklistRepository {
     private const val PREFS_NAME = "adblock_prefs"
     private const val KEY_CONFIGS_JSON = "configs_json"
     private const val KEY_ENTRY_COUNTS_JSON = "entry_counts_json"
+    private const val KEY_ALLOWED_JSON = "allowed_json"
+    private const val KEY_DOMAIN_APPS_JSON = "domain_apps_json"
     private const val BASE_URL = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/"
 
     private class Source(
@@ -52,14 +54,20 @@ object BlocklistRepository {
         Source("anti_piracy", "Piracy", "Sites distributing pirated content.", "Content", "anti.piracy.txt")
     )
 
+    /** Recorded when Android couldn't say which app sent a query. */
+    const val UNKNOWN_APP = "?"
+
     private lateinit var appContext: Context
     @Volatile
     private var initialized = false
     private val states = ConcurrentHashMap<String, ListState>()
     private val listBlocked = ConcurrentHashMap<String, AtomicLong>()
     private val domainBlocked = ConcurrentHashMap<String, AtomicLong>()
+    /** Domain -> app (package or system name) -> times that app's lookup was blocked. */
+    private val domainApps = ConcurrentHashMap<String, ConcurrentHashMap<String, AtomicLong>>()
     private val syncing: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val failed: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val allowed: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val syncExecutor = Executors.newSingleThreadExecutor()
     private val saveExecutor = Executors.newSingleThreadScheduledExecutor()
     private val saveScheduled = AtomicBoolean(false)
@@ -93,6 +101,23 @@ object BlocklistRepository {
             try {
                 val json = JSONObject(prefs.getString(KEY_ENTRY_COUNTS_JSON, null) ?: "{}")
                 for (key in json.keys()) domainBlocked[key] = AtomicLong(json.optLong(key))
+            } catch (_: Exception) {
+            }
+
+            try {
+                val json = JSONObject(prefs.getString(KEY_DOMAIN_APPS_JSON, null) ?: "{}")
+                for (domain in json.keys()) {
+                    val apps = json.getJSONObject(domain)
+                    domainApps[domain] = ConcurrentHashMap<String, AtomicLong>().apply {
+                        for (app in apps.keys()) put(app, AtomicLong(apps.optLong(app)))
+                    }
+                }
+            } catch (_: Exception) {
+            }
+
+            try {
+                val json = JSONArray(prefs.getString(KEY_ALLOWED_JSON, null) ?: "[]")
+                for (i in 0 until json.length()) allowed.add(json.getString(i))
             } catch (_: Exception) {
             }
             initialized = true
@@ -195,24 +220,75 @@ object BlocklistRepository {
         return if (domain.all { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' || it == '_' }) domain else null
     }
 
-    // ---- Blocked request stats ----
+    // ---- Allowed domains ----
 
-    fun recordBlocked(context: Context, domain: String, listIds: List<String>) {
+    /** True if the user unblocked this domain or one of its parent domains. */
+    fun isAllowed(context: Context, domain: String): Boolean {
         init(context)
-        for (id in listIds) listBlocked[id]?.incrementAndGet()
-        domainBlocked.computeIfAbsent(domain.lowercase().trimEnd('.')) { AtomicLong() }.incrementAndGet()
+        if (allowed.isEmpty()) return false
+        var d = domain.lowercase().trimEnd('.')
+        while (true) {
+            if (d in allowed) return true
+            val i = d.indexOf('.')
+            if (i < 0) return false
+            d = d.substring(i + 1)
+        }
+    }
+
+    /** Stops blocking this domain (and its subdomains) and drops it from the blocked stats. */
+    fun allow(context: Context, domain: String) {
+        init(context)
+        val d = domain.lowercase().trimEnd('.')
+        allowed.add(d)
+        domainBlocked.remove(d)
+        domainApps.remove(d)
         scheduleSave()
     }
 
+    fun disallow(context: Context, domain: String) {
+        init(context)
+        allowed.remove(domain.lowercase().trimEnd('.'))
+        scheduleSave()
+    }
+
+    // ---- Blocked request stats ----
+
+    /** [app] is the app that asked, if known. */
+    fun recordBlocked(context: Context, domain: String, listIds: List<String>, app: String?) {
+        init(context)
+        val d = domain.lowercase().trimEnd('.')
+        for (id in listIds) listBlocked[id]?.incrementAndGet()
+        domainBlocked.computeIfAbsent(d) { AtomicLong() }.incrementAndGet()
+        if (app != null) {
+            domainApps.computeIfAbsent(d) { ConcurrentHashMap() }.computeIfAbsent(app) { AtomicLong() }.incrementAndGet()
+        }
+        scheduleSave()
+    }
+
+    /** Apps that looked up this domain while it was blocked, most frequent first. */
+    fun appsFor(context: Context, domain: String): List<Pair<String, Long>> {
+        init(context)
+        return domainApps[domain.lowercase().trimEnd('.')].orEmpty()
+            .map { it.key to it.value.get() }
+            .sortedByDescending { it.second }
+    }
+
+    /** Blocked domains by count, followed by the domains the user unblocked. */
     fun blockedEntries(context: Context): List<BlockedEntry> {
         init(context)
-        return domainBlocked.map { BlockedEntry(it.key, it.value.get()) }
+        val blocked = domainBlocked.filterKeys { it !in allowed }
+            .map { (domain, count) ->
+                val apps = domainApps[domain].orEmpty().entries.sortedByDescending { it.value.get() }.map { it.key }
+                BlockedEntry(domain, count.get(), apps = apps)
+            }
             .sortedWith(compareByDescending<BlockedEntry> { it.count }.thenBy { it.domain })
+        return blocked + allowed.sorted().map { BlockedEntry(it, 0, allowed = true) }
     }
 
     fun clearStats(context: Context) {
         init(context)
         domainBlocked.clear()
+        domainApps.clear()
         listBlocked.values.forEach { it.set(0) }
         scheduleSave()
     }
@@ -242,10 +318,16 @@ object BlocklistRepository {
         }
         val entries = JSONObject()
         for ((domain, count) in domainBlocked) entries.put(domain, count.get())
+        val apps = JSONObject()
+        for ((domain, counts) in domainApps) {
+            apps.put(domain, JSONObject().apply { for ((app, n) in counts) put(app, n.get()) })
+        }
 
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_CONFIGS_JSON, lists.toString())
             .putString(KEY_ENTRY_COUNTS_JSON, entries.toString())
+            .putString(KEY_DOMAIN_APPS_JSON, apps.toString())
+            .putString(KEY_ALLOWED_JSON, JSONArray(allowed.sorted()).toString())
             .apply()
     }
 }

@@ -12,8 +12,9 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Tracks the DNS servers of the network the phone would use without the VPN (Wi-Fi or Ethernet
  * first, then mobile data), so lookups go to the local network's resolver. Falls back to 1.1.1.1.
+ * [onChange] runs when the servers change, e.g. on joining another Wi-Fi network.
  */
-class UpstreamDns(context: Context) {
+class UpstreamDns(context: Context, private val onChange: () -> Unit) {
 
     class Server(val address: InetAddress, val network: Network?)
 
@@ -66,7 +67,11 @@ class UpstreamDns(context: Context) {
                 if (lp.dnsServers.isEmpty()) null else Triple(network, nc, lp)
             }
             .minByOrNull { (_, nc, _) -> rank(nc) }
-        servers = best?.let { (network, _, lp) -> lp.dnsServers.map { Server(it, network) } }.orEmpty() + FALLBACK
+        val next = best?.let { (network, _, lp) -> lp.dnsServers.map { Server(it, network) } }.orEmpty() + FALLBACK
+        // Capabilities change often (e.g. signal strength); only report actual server changes
+        if (next.map { it.address to it.network } == servers.map { it.address to it.network }) return
+        servers = next
+        onChange()
     }
 
     private fun rank(nc: NetworkCapabilities): Int {

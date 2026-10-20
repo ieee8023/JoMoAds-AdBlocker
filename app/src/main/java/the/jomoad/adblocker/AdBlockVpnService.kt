@@ -2,20 +2,30 @@ package the.jomoad.adblocker
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
 import android.net.VpnService
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.system.OsConstants
+import the.jomoad.adblocker.data.AppSettings
+import the.jomoad.adblocker.data.AppSettings.Toggle
 import the.jomoad.adblocker.data.BlocklistRepository
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 /**
- * DNS-only VPN: routes the VPN's DNS server into a tunnel, answers blocked names with NXDOMAIN
- * and forwards everything else upstream.
+ * DNS-only VPN: routes the VPN's DNS server (and optionally well-known public DNS servers) into a
+ * tunnel, answers blocked names with NXDOMAIN or 0.0.0.0 and forwards everything else upstream.
  *
  * Whether the user wants it on is persisted, so the service reconnects after crashes, tunnel
  * failures, the process being killed, reboots and app updates. It gives up if failures repeat
@@ -31,6 +41,8 @@ class AdBlockVpnService : VpnService() {
 
         private const val VPN_ADDRESS = "10.0.0.2"
         private const val VPN_DNS = "10.0.0.1"
+        private const val VPN_ADDRESS6 = "fd00:6a6f:6d6f::2"
+        private const val VPN_DNS6 = "fd00:6a6f:6d6f::1"
 
         private const val RETRY_DELAY_MS = 3_000L
         private const val MAX_FAILURES = 5
@@ -49,7 +61,7 @@ class AdBlockVpnService : VpnService() {
         fun start(context: Context) = send(context, ACTION_START)
         fun stop(context: Context) = send(context, ACTION_STOP)
 
-        /** Re-creates the tunnel, which makes Android drop its cached DNS answers. */
+        /** Re-creates the tunnel, which applies new settings and makes Android drop its cached DNS answers. */
         fun flushDns(context: Context) = send(context, ACTION_RESTART)
 
         /**
@@ -80,9 +92,15 @@ class AdBlockVpnService : VpnService() {
     private lateinit var upstream: UpstreamDns
     private var tun: ParcelFileDescriptor? = null
 
+    /** Replaced on every connect, so flushing DNS also empties it. */
+    @Volatile
+    private var cache = DnsCache()
+    private val appNames = ConcurrentHashMap<Int, String>()
+
     override fun onCreate() {
         super.onCreate()
-        upstream = UpstreamDns(this).also { it.start() }
+        // Another network's resolver may answer differently (e.g. local names), so start over
+        upstream = UpstreamDns(this) { cache.clear() }.also { it.start() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -97,10 +115,7 @@ class AdBlockVpnService : VpnService() {
                 prefs(this).edit().remove(KEY_FAILURES).commit()
                 connect()
             }
-            ACTION_RESTART -> if (isWanted(this)) {
-                disconnect()
-                connect()
-            }
+            ACTION_RESTART -> if (isWanted(this)) reconnect()
             else -> { // ACTION_RESUME, or restarted by Android after our process died
                 if (!isWanted(this)) {
                     stopSelf()
@@ -141,13 +156,7 @@ class AdBlockVpnService : VpnService() {
         if (running) return
         main.removeCallbacksAndMessages(null)
         val fd = try {
-            Builder()
-                .setSession(getString(R.string.app_name))
-                .addAddress(VPN_ADDRESS, 32)
-                .addDnsServer(VPN_DNS)
-                .addRoute(VPN_DNS, 32)
-                .setBlocking(true)
-                .establish()
+            buildTunnel().establish()
         } catch (_: Exception) {
             null
         }
@@ -161,9 +170,69 @@ class AdBlockVpnService : VpnService() {
             return
         }
         tun = fd
+        cache = DnsCache()
         running = true
         ActiveBlocklist.reload(this)
         Thread({ readLoop(fd) }, "dns-tunnel").start()
+    }
+
+    /**
+     * Swaps in a fresh tunnel, which picks up new settings and makes Android drop its cached
+     * answers. The new one is established before the old one is closed: closing first can make
+     * Android tear down the VPN network after the new tunnel is up, leaving DNS with nowhere to go.
+     */
+    private fun reconnect() {
+        val old = tun
+        if (!running || old == null) {
+            connect()
+            return
+        }
+        val fd = try {
+            buildTunnel().establish()
+        } catch (_: Exception) {
+            null
+        }
+        if (fd == null) {
+            disconnect()
+            scheduleRecover("Couldn't restart the VPN")
+            return
+        }
+        tun = fd
+        cache = DnsCache()
+        try {
+            old.close()
+        } catch (_: Exception) {
+        }
+        Thread({ readLoop(fd) }, "dns-tunnel").start()
+    }
+
+    private fun buildTunnel(): Builder {
+        val ipv6 = AppSettings[this, Toggle.IPV6]
+        val builder = Builder()
+            .setSession(getString(R.string.app_name))
+            .addAddress(VPN_ADDRESS, 32)
+            .addDnsServer(VPN_DNS)
+            .addRoute(VPN_DNS, 32)
+            .setBlocking(true)
+        if (ipv6) {
+            builder.addAddress(VPN_ADDRESS6, 128)
+                .addDnsServer(VPN_DNS6)
+                .addRoute(VPN_DNS6, 128)
+        }
+        if (AppSettings[this, Toggle.CATCH_PUBLIC_DNS]) {
+            // Only port 53 gets answered; anything else sent to these addresses is dropped
+            for (ip in DnsBypass.publicDnsServers) {
+                if (ip is Inet4Address) builder.addRoute(ip, 32) else if (ipv6) builder.addRoute(ip, 128)
+            }
+        }
+        for (pkg in AppSettings.bypassApps(this)) {
+            try {
+                builder.addDisallowedApplication(pkg)
+            } catch (_: PackageManager.NameNotFoundException) {
+                // Uninstalled since it was picked
+            }
+        }
+        return builder
     }
 
     private fun disconnect() {
@@ -222,23 +291,50 @@ class AdBlockVpnService : VpnService() {
 
     private fun handle(query: Ip.UdpPacket, output: FileOutputStream) {
         try {
-            val reply = answer(query.payload) ?: return
+            val reply = answer(query) ?: return
             val packet = Ip.buildUdp(query.dst, query.src, 53, query.srcPort, reply)
             synchronized(output) { output.write(packet) }
         } catch (_: Exception) {
         }
     }
 
-    private fun answer(query: ByteArray): ByteArray? {
-        val q = Dns.parseQuestion(query)
-        if (q != null) {
-            val lists = ActiveBlocklist.current?.findBlockingLists(q.first)
-            if (lists != null) {
-                BlocklistRepository.recordBlocked(this, q.first, lists)
-                return Dns.nxdomain(query, q.second)
-            }
+    private fun answer(packet: Ip.UdpPacket): ByteArray? {
+        val query = packet.payload
+        val (name, end) = Dns.parseQuestion(query) ?: return forward(query)
+        val blockEncrypted = AppSettings[this, Toggle.BLOCK_ENCRYPTED_DNS]
+        // Firefox only turns off its own DNS-over-HTTPS on "no such domain", so never answer 0.0.0.0 here
+        if (blockEncrypted && DnsBypass.isFirefoxCanary(name)) return Dns.nxdomain(query, end)
+
+        val lists = ActiveBlocklist.current?.findBlockingLists(name)
+        val encrypted = blockEncrypted && DnsBypass.isEncryptedDnsHost(name)
+        if ((lists != null || encrypted) && !BlocklistRepository.isAllowed(this, name)) {
+            BlocklistRepository.recordBlocked(this, name, lists.orEmpty(), requester(packet))
+            return if (AppSettings[this, Toggle.NULL_ADDRESS]) Dns.nullAddress(query, end) else Dns.nxdomain(query, end)
         }
-        return forward(query)
+
+        if (!AppSettings[this, Toggle.DNS_CACHE]) return forward(query)
+        val cache = cache
+        val key = Dns.cacheKey(query, name, end)
+        cache.get(key, query, end)?.let { return it }
+        return forward(query)?.also { cache.put(key, query, end, it) }
+    }
+
+    /** The app that sent this query (package or system name), or null if Android can't tell us. */
+    private fun requester(packet: Ip.UdpPacket): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val uid = try {
+            getSystemService(ConnectivityManager::class.java).getConnectionOwnerUid(
+                OsConstants.IPPROTO_UDP,
+                InetSocketAddress(InetAddress.getByAddress(packet.src), packet.srcPort),
+                InetSocketAddress(InetAddress.getByAddress(packet.dst), 53)
+            )
+        } catch (_: Exception) {
+            -1
+        }
+        if (uid < 0) return BlocklistRepository.UNKNOWN_APP
+        return appNames.computeIfAbsent(uid) {
+            packageManager.getPackagesForUid(uid)?.singleOrNull() ?: packageManager.getNameForUid(uid) ?: "uid $uid"
+        }
     }
 
     /** Tries the current network's DNS servers in order, then the fallback. */

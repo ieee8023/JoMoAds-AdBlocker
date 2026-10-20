@@ -14,4 +14,11 @@ data class BlocklistConfig(
     val syncFailed: Boolean
 )
 
-data class BlockedEntry(val domain: String, val count: Long)
+/** A blocked domain, or one the user unblocked ([allowed]), which has no count. */
+/** [apps] are the package names that looked up [domain], most frequent first. */
+data class BlockedEntry(
+    val domain: String,
+    val count: Long,
+    val allowed: Boolean = false,
+    val apps: List<String> = emptyList()
+)

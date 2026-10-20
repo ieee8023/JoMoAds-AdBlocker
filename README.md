@@ -6,12 +6,15 @@ It hosts a vpn locally. Dns requests come in and it checks a filter list. It blo
 
 <img src="docs/overview.png" alt="How JoMoAds AdBlocker filters DNS through a local VPN">
 
-[![Download APK](https://img.shields.io/github/v/release/ieee8023/JoMoAd-AdBlocker?label=Download%20APK&style=for-the-badge&logo=android)](https://github.com/ieee8023/JoMoAd-AdBlocker/releases/latest)
+[![Download APK](https://img.shields.io/github/v/release/ieee8023/JoMoAds-AdBlocker?label=Download%20APK&style=for-the-badge&logo=android)](https://github.com/ieee8023/JoMoAds-AdBlocker/releases/latest)
 
 <img src="docs/screenshot.png" alt="JoMoAds AdBlocker blocklist screen" width="300">
 
 - Blocks ads, trackers and malware using [HaGeZi blocklists](https://github.com/hagezi/dns-blocklists)
-- Lists update weekly; see what was blocked in the **Blocked** tab
+- Lists update weekly; see what was blocked in the **Blocked** tab, and tap a domain to see which apps asked for it (Android 10+)
+- Stops apps from getting around it with encrypted DNS (DNS-over-HTTPS) or hard-coded public DNS servers, over IPv4 and IPv6
+- Caches DNS answers, can answer blocked lookups with 0.0.0.0 instead of "no such domain", and lets you pick apps that skip the blocker
+- Warns when Android's Private DNS is set to a specific provider, which bypasses the blocker
 - Reconnects on its own if it stops
 
 ## Build

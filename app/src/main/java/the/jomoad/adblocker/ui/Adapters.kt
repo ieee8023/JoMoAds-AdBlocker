@@ -1,8 +1,14 @@
 package the.jomoad.adblocker.ui
 
+import android.content.Context
+import android.graphics.drawable.Drawable
 import android.text.format.DateUtils
+import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.ViewGroup
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.core.view.isVisible
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
@@ -96,19 +102,73 @@ class ListsAdapter(
     }
 }
 
-/** Blocked domains with how many times each was blocked. */
-class BlockedAdapter : ListAdapter<BlockedEntry, BlockedAdapter.Holder>(Diff) {
+/** Blocked domains with how many times each was blocked. Tapping a row calls [onOpen]. */
+class BlockedAdapter(
+    private val onUnblock: (domain: String) -> Unit,
+    private val onBlock: (domain: String) -> Unit,
+    private val onOpen: (entry: BlockedEntry) -> Unit
+) : ListAdapter<BlockedEntry, BlockedAdapter.Holder>(Diff) {
 
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) =
-        Holder(ItemBlockedEntryBinding.inflate(LayoutInflater.from(parent.context), parent, false))
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
+        val holder = Holder(ItemBlockedEntryBinding.inflate(LayoutInflater.from(parent.context), parent, false))
+        holder.b.btnUnblock.setOnClickListener {
+            val position = holder.bindingAdapterPosition
+            if (position == RecyclerView.NO_POSITION) return@setOnClickListener
+            val entry = getItem(position)
+            if (entry.allowed) onBlock(entry.domain) else onUnblock(entry.domain)
+        }
+        holder.b.root.setOnClickListener {
+            val position = holder.bindingAdapterPosition
+            if (position != RecyclerView.NO_POSITION) onOpen(getItem(position))
+        }
+        return holder
+    }
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val entry = getItem(position)
         holder.b.tvDomain.text = entry.domain
-        holder.b.tvCount.text = formatCount(entry.count)
+        holder.b.tvCount.text = if (entry.allowed) "–" else formatCount(entry.count)
+        holder.b.btnUnblock.text = if (entry.allowed) "Block" else "Unblock"
+        bindApps(holder.b.llApps, entry.apps)
     }
 
+    /** A tight row of small app icons, with "+N" when there are more than fit. */
+    private fun bindApps(row: LinearLayout, apps: List<String>) {
+        row.removeAllViews()
+        row.isVisible = apps.isNotEmpty()
+        if (apps.isEmpty()) return
+        val context = row.context
+        val size = dp(context, 16)
+        val gap = dp(context, 3)
+        for (key in apps.take(MAX_ICONS)) {
+            row.addView(ImageView(context).apply {
+                setImageDrawable(icon(context, key))
+                contentDescription = key
+            }, LinearLayout.LayoutParams(size, size).apply { marginEnd = gap })
+        }
+        if (apps.size > MAX_ICONS) {
+            row.addView(TextView(context).apply {
+                text = "+${apps.size - MAX_ICONS}"
+                setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_LabelSmall)
+            })
+        }
+    }
+
+    // Icon lookups hit PackageManager, so remember them across rebinds
+    private val icons = HashMap<String, Drawable?>()
+
+    private fun icon(context: Context, key: String): Drawable? = icons.getOrPut(key) {
+        Apps.describe(context, key).icon ?: context.getDrawable(android.R.drawable.sym_def_app_icon)
+    }
+
+    private fun dp(context: Context, value: Int) =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), context.resources.displayMetrics).toInt()
+
     class Holder(val b: ItemBlockedEntryBinding) : RecyclerView.ViewHolder(b.root)
+
+    private companion object {
+        const val MAX_ICONS = 8
+    }
 
     private object Diff : DiffUtil.ItemCallback<BlockedEntry>() {
         override fun areItemsTheSame(a: BlockedEntry, b: BlockedEntry) = a.domain == b.domain

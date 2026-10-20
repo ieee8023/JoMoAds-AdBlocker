@@ -2,7 +2,6 @@ package the.jomoad.adblocker
 
 import android.content.Context
 import the.jomoad.adblocker.data.BlocklistRepository
-import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -166,89 +165,3 @@ class LoadedBlocklist private constructor(
     }
 }
 
-object Dns {
-    /** Returns the queried name and the offset where the question section ends. */
-    fun parseQuestion(dns: ByteArray): Pair<String, Int>? {
-        if (dns.size < 17) return null
-        var p = 12
-        val sb = StringBuilder()
-        while (true) {
-            if (p >= dns.size) return null
-            val len = dns[p].toInt() and 0xFF
-            p++
-            if (len == 0) break
-            if ((len and 0xC0) != 0 || p + len > dns.size) return null
-            if (sb.isNotEmpty()) sb.append('.')
-            sb.append(String(dns, p, len, Charsets.US_ASCII))
-            p += len
-        }
-        if (p + 4 > dns.size) return null
-        return sb.toString() to (p + 4)
-    }
-
-    /** Builds an NXDOMAIN reply for the given query. */
-    fun nxdomain(query: ByteArray, questionEnd: Int): ByteArray {
-        val r = query.copyOfRange(0, questionEnd)
-        r[2] = (query[2].toInt() or 0x80).toByte() // QR = response, keeps opcode and RD
-        r[3] = 0x83.toByte()                       // RA + RCODE 3 (name error)
-        for (i in 6..11) r[i] = 0                  // no answer, authority or extra records
-        return r
-    }
-}
-
-object Ip {
-    class UdpPacket(val src: ByteArray, val dst: ByteArray, val srcPort: Int, val payload: ByteArray)
-
-    /** Returns the packet if it is an IPv4 UDP packet to port 53, otherwise null. */
-    fun parseDnsQuery(buf: ByteArray, n: Int): UdpPacket? {
-        if (n < 28 || (buf[0].toInt() shr 4) != 4 || buf[9].toInt() != 17) return null
-        val ihl = (buf[0].toInt() and 0x0F) * 4
-        if (ihl < 20 || n < ihl + 8 || port(buf, ihl + 2) != 53) return null
-        return UdpPacket(
-            src = buf.copyOfRange(12, 16),
-            dst = buf.copyOfRange(16, 20),
-            srcPort = port(buf, ihl),
-            payload = buf.copyOfRange(ihl + 8, n)
-        )
-    }
-
-    private fun port(b: ByteArray, off: Int): Int =
-        ((b[off].toInt() and 0xFF) shl 8) or (b[off + 1].toInt() and 0xFF)
-
-    private fun checksum(a: ByteArray, off: Int, len: Int): Int {
-        var sum = 0
-        var i = off
-        while (i < off + len) {
-            sum += ((a[i].toInt() and 0xFF) shl 8) or (a[i + 1].toInt() and 0xFF)
-            i += 2
-        }
-        while ((sum shr 16) != 0) sum = (sum and 0xFFFF) + (sum shr 16)
-        return sum.inv() and 0xFFFF
-    }
-
-    /** Wraps a payload in an IPv4 + UDP packet. */
-    fun buildUdp(src: ByteArray, dst: ByteArray, srcPort: Int, dstPort: Int, payload: ByteArray): ByteArray {
-        val total = 28 + payload.size
-        val b = ByteBuffer.allocate(total)
-        b.put(0x45.toByte())
-        b.put(0.toByte())
-        b.putShort(total.toShort())
-        b.putShort(0)
-        b.putShort(0x4000.toShort())
-        b.put(64.toByte())
-        b.put(17.toByte())
-        b.putShort(0)
-        b.put(src)
-        b.put(dst)
-        val arr = b.array()
-        val c = checksum(arr, 0, 20)
-        arr[10] = (c shr 8).toByte()
-        arr[11] = c.toByte()
-        b.putShort(srcPort.toShort())
-        b.putShort(dstPort.toShort())
-        b.putShort((8 + payload.size).toShort())
-        b.putShort(0) // UDP checksum is optional over IPv4
-        b.put(payload)
-        return arr
-    }
-}
