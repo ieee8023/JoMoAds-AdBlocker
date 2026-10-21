@@ -15,17 +15,37 @@ import the.jomoad.adblocker.databinding.ItemAppBinding
 class AppItem(val key: String, val label: String, val detail: String, val icon: Drawable?)
 
 object Apps {
-    /** Looks up an app by package name, falling back to a readable name for system and unknown senders. */
-    fun describe(context: Context, key: String, detail: String? = null): AppItem {
+    /** Prefix of the key recorded for an app whose package name Android didn't reveal. */
+    const val UID_PREFIX = "uid "
+
+    /**
+     * The package for a key recorded as "uid N", if Android reveals it now (package visibility can
+     * change, e.g. when the app is added to the manifest's <queries>). Other keys are returned as is.
+     */
+    fun resolve(context: Context, key: String): String {
+        if (!key.startsWith(UID_PREFIX)) return key
+        val uid = key.removePrefix(UID_PREFIX).toIntOrNull() ?: return key
+        return context.packageManager.getPackagesForUid(uid)?.singleOrNull() ?: key
+    }
+
+    /**
+     * Looks up an app by package name, falling back to a readable name for system, hidden and unknown
+     * senders. [AppItem.key] is the resolved key, so items for the same app compare equal.
+     */
+    fun describe(context: Context, key: String): AppItem {
         val pm = context.packageManager
         if (key == BlocklistRepository.UNKNOWN_APP) {
-            return AppItem(key, "Unknown app", detail ?: "Android couldn't tell which app asked", null)
+            return AppItem(key, "Unknown app", "Android couldn't tell which app asked", null)
+        }
+        val resolved = resolve(context, key)
+        if (resolved.startsWith(UID_PREFIX)) {
+            return AppItem(resolved, "Hidden app (${resolved})", "Android doesn't share its name", null)
         }
         return try {
-            val info = pm.getApplicationInfo(key, 0)
-            AppItem(key, pm.getApplicationLabel(info).toString(), detail ?: key, pm.getApplicationIcon(info))
+            val info = pm.getApplicationInfo(resolved, 0)
+            AppItem(resolved, pm.getApplicationLabel(info).toString(), resolved, pm.getApplicationIcon(info))
         } catch (_: PackageManager.NameNotFoundException) {
-            AppItem(key, "System: $key", detail ?: key, null)
+            AppItem(resolved, "System component", resolved, null)
         }
     }
 

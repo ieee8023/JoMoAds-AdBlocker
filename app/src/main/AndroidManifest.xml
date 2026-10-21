@@ -1,14 +1,75 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <!-- Lists apps for "Bypass apps" and names the apps that looked up a blocked domain -->
-    <uses-permission
-        android:name="android.permission.QUERY_ALL_PACKAGES"
-        tools:ignore="QueryAllPackagesPermission" />
+
+    <!--
+        Package visibility without QUERY_ALL_PACKAGES (not allowed on Google Play for this use).
+        Apps with a launcher icon are visible, which covers "Bypass apps" and most apps that look
+        up blocked domains. Apps without one are hidden unless named below, and show up as a uid.
+    -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <!-- <package android:name="com.android.bips" />
+        <package android:name="com.google.android.accessibility.switchaccess" />
+        <package android:name="com.google.android.apps.gcs" />
+        <package android:name="com.google.android.apps.restore" />
+        <package android:name="com.google.android.apps.work.clouddpc" />
+        <package android:name="com.google.android.as.oss" />
+        <package android:name="com.google.android.captiveportallogin" />
+        <package android:name="com.google.android.configupdater" />
+        <package android:name="com.google.android.contactkeys" />
+        <package android:name="com.google.android.feedback" />
+        <package android:name="com.google.android.hotspot2.osulogin" />
+        <package android:name="com.google.android.ims" />
+        <package android:name="com.google.android.partnersetup" />
+        <package android:name="com.google.android.printservice.recommendation" />
+        <package android:name="com.google.android.rkpdapp" />
+        <package android:name="com.google.android.safetycore" />
+        <package android:name="com.google.android.setupwizard" />
+        <package android:name="com.google.android.webview" />
+        <package android:name="com.google.ar.core" />
+        <package android:name="com.verizon.mips.services" />
+        <package android:name="com.coloros.activation" />
+        <package android:name="com.coloros.lockassistant" />
+        <package android:name="com.coloros.operationManual" />
+        <package android:name="com.coloros.smartsidebar" />
+        <package android:name="com.coloros.weather.service" />
+        <package android:name="com.heytap.accessory" />
+        <package android:name="com.oneplus.account" />
+        <package android:name="com.oneplus.membership" />
+        <package android:name="com.oplus.aiunit" />
+        <package android:name="com.oplus.aod" />
+        <package android:name="com.oplus.cast" />
+        <package android:name="com.oplus.cota" />
+        <package android:name="com.oplus.encryption" />
+        <package android:name="com.oplus.linker" />
+        <package android:name="com.oplus.melody" />
+        <package android:name="com.oplus.metis" />
+        <package android:name="com.oplus.ndsf" />
+        <package android:name="com.oplus.ocs" />
+        <package android:name="com.oplus.omoji" />
+        <package android:name="com.oplus.onet" />
+        <package android:name="com.oplus.pantanal.ums" />
+        <package android:name="com.oplus.romupdate" />
+        <package android:name="com.oplus.screenrecorder" />
+        <package android:name="com.oplus.sos" />
+        <package android:name="com.oplus.statistics.rom" />
+        <package android:name="com.oplus.upgradeguide" />
+        <package android:name="com.oplus.wallpapers" />
+        <package android:name="com.oppo.quicksearchbox" />
+        <package android:name="com.facebook.appmanager" />
+        <package android:name="com.facebook.services" />
+        <package android:name="com.facebook.system" />
+        <package android:name="com.miui.analytics" />
+        <package android:name="com.miui.daemon" />
+        <package android:name="com.miui.msa.global" /> -->
+    </queries>
 
     <application
         android:allowBackup="false"

@@ -13,6 +13,7 @@ import android.system.OsConstants
 import the.jomoad.adblocker.data.AppSettings
 import the.jomoad.adblocker.data.AppSettings.Toggle
 import the.jomoad.adblocker.data.BlocklistRepository
+import the.jomoad.adblocker.ui.Apps
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.DatagramSocket
@@ -356,7 +357,7 @@ class AdBlockVpnService : VpnService() {
         }
         if (uid < 0) return BlocklistRepository.UNKNOWN_APP
         return appNames.computeIfAbsent(uid) {
-            packageManager.getPackagesForUid(uid)?.singleOrNull() ?: packageManager.getNameForUid(uid) ?: "uid $uid"
+            packageManager.getPackagesForUid(uid)?.singleOrNull() ?: packageManager.getNameForUid(uid) ?: "${Apps.UID_PREFIX}$uid"
         }
     }
 }

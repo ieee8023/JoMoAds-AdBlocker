@@ -133,8 +133,9 @@ class BlockedAdapter(
     }
 
     /** A tight row of small app icons, with "+N" when there are more than fit. */
-    private fun bindApps(row: LinearLayout, apps: List<String>) {
+    private fun bindApps(row: LinearLayout, recorded: List<String>) {
         row.removeAllViews()
+        val apps = recorded.map { key -> resolved.getOrPut(key) { Apps.resolve(row.context, key) } }.distinct()
         row.isVisible = apps.isNotEmpty()
         if (apps.isEmpty()) return
         val context = row.context
@@ -154,8 +155,9 @@ class BlockedAdapter(
         }
     }
 
-    // Icon lookups hit PackageManager, so remember them across rebinds
+    // Lookups hit PackageManager, so remember them across rebinds
     private val icons = HashMap<String, Drawable?>()
+    private val resolved = HashMap<String, String>()
 
     private fun icon(context: Context, key: String): Drawable? = icons.getOrPut(key) {
         Apps.describe(context, key).icon ?: context.getDrawable(android.R.drawable.sym_def_app_icon)

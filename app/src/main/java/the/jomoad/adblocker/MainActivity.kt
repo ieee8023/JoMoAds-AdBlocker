@@ -311,9 +311,13 @@ class MainActivity : AppCompatActivity() {
     private fun showRequesters(entry: BlockedEntry) {
         lifecycleScope.launch {
             val apps = withContext(Dispatchers.IO) {
-                BlocklistRepository.appsFor(this@MainActivity, entry.domain).map { (key, count) ->
-                    Apps.describe(this@MainActivity, key, "${formatCount(count)} blocked")
-                }
+                // The same app can be recorded twice (by package and, while it was hidden, by uid)
+                BlocklistRepository.appsFor(this@MainActivity, entry.domain)
+                    .map { (key, count) -> Apps.describe(this@MainActivity, key) to count }
+                    .groupBy { it.first.key }
+                    .map { (_, same) -> same.first().first to same.sumOf { it.second } }
+                    .sortedByDescending { it.second }
+                    .map { (app, count) -> AppItem(app.key, app.label, "${app.detail} · ${formatCount(count)} blocked", app.icon) }
             }
             val dialog = MaterialAlertDialogBuilder(this@MainActivity).setTitle(entry.domain)
             if (apps.isEmpty()) {
