@@ -196,7 +196,9 @@ class MainActivity : AppCompatActivity() {
         val items = if (query.isEmpty()) blocked else blocked.filter { it.domain.contains(query, ignoreCase = true) }
         blockedAdapter.submitList(items)
         b.tvEmpty.isVisible = items.isEmpty()
-        b.tvEmpty.setTextIfChanged(if (query.isEmpty()) "No blocked requests yet" else "No matches")
+        b.tvEmpty.setTextIfChanged(
+            if (query.isEmpty()) "No blocked requests in the last ${BlocklistRepository.KEEP_DAYS} days" else "No matches"
+        )
     }
 
     /** The Private DNS hostname if Android is in strict mode, which sends DNS around the tunnel. */
@@ -392,7 +394,7 @@ class MainActivity : AppCompatActivity() {
     private fun confirmClear() {
         MaterialAlertDialogBuilder(this)
             .setTitle("Clear blocked requests?")
-            .setMessage("This resets all blocked request counts.")
+            .setMessage("This resets all blocked request counts. Counts older than ${BlocklistRepository.KEEP_DAYS} days are dropped on their own.")
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Clear") { _, _ ->
                 BlocklistRepository.clearStats(this)

@@ -11,7 +11,7 @@ It hosts a vpn locally. Dns requests come in and it checks a filter list. It blo
 <img src="docs/screenshot.png" alt="JoMoAds AdBlocker blocklist screen" width="300">
 
 - Blocks ads, trackers and malware using [HaGeZi blocklists](https://github.com/hagezi/dns-blocklists)
-- Lists update weekly; see what was blocked in the **Blocked** tab, and tap a domain to see which apps asked for it (Android 10+)
+- Lists update weekly; see what was blocked over the last 3 days in the **Blocked** tab, and tap a domain to see which apps asked for it (Android 10+)
 - Stops apps from getting around it with encrypted DNS (DNS-over-HTTPS) or hard-coded public DNS servers, over IPv4 and IPv6
 - Caches DNS answers, can answer blocked lookups with 0.0.0.0 instead of "no such domain", and lets you pick apps that skip the blocker
 - Warns when Android's Private DNS is set to a specific provider, which bypasses the blocker

@@ -11,12 +11,13 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Tracks the DNS servers of the network the phone would use without the VPN (Wi-Fi or Ethernet
- * first, then mobile data), so lookups go to the local network's resolver. Falls back to 1.1.1.1.
+ * first, then mobile data), so lookups go to the local network's resolver. Falls back to Cloudflare
+ * over IPv4, then IPv6 for IPv6-only networks.
  * [onChange] runs when the servers change, e.g. on joining another Wi-Fi network.
  */
 class UpstreamDns(context: Context, private val onChange: () -> Unit) {
 
-    class Server(val address: InetAddress, val network: Network?)
+    class Server(val address: InetAddress, val network: Network?, val port: Int = 53)
 
     private val cm = context.getSystemService(ConnectivityManager::class.java)
     private val caps = ConcurrentHashMap<Network, NetworkCapabilities>()
@@ -86,6 +87,7 @@ class UpstreamDns(context: Context, private val onChange: () -> Unit) {
     }
 
     companion object {
-        private val FALLBACK = listOf(Server(InetAddress.getByName("1.1.1.1"), null))
+        private val FALLBACK = listOf("1.1.1.1", "2606:4700:4700::1111")
+            .map { Server(InetAddress.getByName(it), null) } // literals: no lookup happens
     }
 }

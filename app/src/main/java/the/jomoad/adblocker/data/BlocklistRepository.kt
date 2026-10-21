@@ -8,6 +8,7 @@ import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -18,13 +19,17 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * Process-wide store for blocklist settings, downloads and blocked-request stats.
  * All state lives in thread-safe maps; the UI only ever sees immutable snapshots.
+ *
+ * Stats cover the last [KEEP_DAYS] days. They're kept in [StatsDb] by day and totalled in
+ * memory; new counts are written in batches.
  */
 object BlocklistRepository {
 
     private const val PREFS_NAME = "adblock_prefs"
     private const val KEY_CONFIGS_JSON = "configs_json"
-    private const val KEY_ENTRY_COUNTS_JSON = "entry_counts_json"
     private const val KEY_ALLOWED_JSON = "allowed_json"
+    // All-time stats from version 1.1 and earlier, replaced by StatsDb
+    private const val KEY_ENTRY_COUNTS_JSON = "entry_counts_json"
     private const val KEY_DOMAIN_APPS_JSON = "domain_apps_json"
     private const val BASE_URL = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/"
 
@@ -37,7 +42,14 @@ object BlocklistRepository {
         val enabledByDefault: Boolean = false
     )
 
-    private class ListState(val isEnabled: Boolean, val lastSynced: Long, val domainCount: Int)
+    /** [etag] and [modified]: the server's validators for the downloaded file, to skip unchanged lists. */
+    private data class ListState(
+        val isEnabled: Boolean,
+        val lastSynced: Long,
+        val domainCount: Int,
+        val etag: String? = null,
+        val modified: String? = null
+    )
 
     private val sources = listOf(
         Source("light", "Multi Light", "Basic ads, trackers and telemetry.", "General", "light.txt"),
@@ -57,6 +69,9 @@ object BlocklistRepository {
     /** Recorded when Android couldn't say which app sent a query. */
     const val UNKNOWN_APP = "?"
 
+    /** Days of blocked-request stats to keep, including today. */
+    const val KEEP_DAYS = 3
+
     private lateinit var appContext: Context
     @Volatile
     private var initialized = false
@@ -71,7 +86,17 @@ object BlocklistRepository {
     private val syncExecutor = Executors.newSingleThreadExecutor()
     private val saveExecutor = Executors.newSingleThreadScheduledExecutor()
     private val saveScheduled = AtomicBoolean(false)
+    private val flushScheduled = AtomicBoolean(false)
     private val whitespace = Regex("\\s+")
+
+    private lateinit var stats: StatsDb
+    /** Guards the pending counts, and the in-memory totals while they're rebuilt. */
+    private val pendingLock = Any()
+    /** Counts not yet written to [stats], by (day, domain, app) and (day, list). */
+    private var pendingDomains = HashMap<Triple<Long, String, String>, Long>()
+    private var pendingLists = HashMap<Pair<Long, String>, Long>()
+    /** The day the totals were last trimmed for. Only used on [saveExecutor] after init. */
+    private var statsDay = 0L
 
     private fun init(context: Context) {
         if (initialized) return
@@ -93,27 +118,25 @@ object BlocklistRepository {
                 states[s.id] = ListState(
                     isEnabled = o?.optBoolean("isEnabled", s.enabledByDefault) ?: s.enabledByDefault,
                     lastSynced = o?.optLong("lastSynced") ?: 0L,
-                    domainCount = o?.optInt("domainCount") ?: 0
+                    domainCount = o?.optInt("domainCount") ?: 0,
+                    etag = o?.optString("etag")?.ifEmpty { null },
+                    modified = o?.optString("modified")?.ifEmpty { null }
                 )
-                listBlocked[s.id] = AtomicLong(o?.optLong("blockedCount") ?: 0L)
+                listBlocked[s.id] = AtomicLong()
+            }
+            // Old all-time stats grew without limit; start over with the rolling window
+            if (prefs.contains(KEY_ENTRY_COUNTS_JSON) || prefs.contains(KEY_DOMAIN_APPS_JSON)) {
+                prefs.edit().remove(KEY_ENTRY_COUNTS_JSON).remove(KEY_DOMAIN_APPS_JSON).apply()
             }
 
+            stats = StatsDb(appContext)
+            statsDay = today()
             try {
-                val json = JSONObject(prefs.getString(KEY_ENTRY_COUNTS_JSON, null) ?: "{}")
-                for (key in json.keys()) domainBlocked[key] = AtomicLong(json.optLong(key))
+                stats.prune(statsDay - KEEP_DAYS + 1)
+                loadTotals()
             } catch (_: Exception) {
             }
-
-            try {
-                val json = JSONObject(prefs.getString(KEY_DOMAIN_APPS_JSON, null) ?: "{}")
-                for (domain in json.keys()) {
-                    val apps = json.getJSONObject(domain)
-                    domainApps[domain] = ConcurrentHashMap<String, AtomicLong>().apply {
-                        for (app in apps.keys()) put(app, AtomicLong(apps.optLong(app)))
-                    }
-                }
-            } catch (_: Exception) {
-            }
+            saveExecutor.scheduleWithFixedDelay({ rollOver() }, 1, 1, TimeUnit.HOURS)
 
             try {
                 val json = JSONArray(prefs.getString(KEY_ALLOWED_JSON, null) ?: "[]")
@@ -155,7 +178,7 @@ object BlocklistRepository {
 
     fun setEnabled(context: Context, id: String, enabled: Boolean) {
         init(context)
-        states.computeIfPresent(id) { _, st -> ListState(enabled, st.lastSynced, st.domainCount) }
+        states.computeIfPresent(id) { _, st -> st.copy(isEnabled = enabled) }
         scheduleSave()
         if (enabled && !listFile(appContext, id).exists()) {
             sync(context, listOf(id)) // reloads when done
@@ -185,11 +208,27 @@ object BlocklistRepository {
         val tmp = File(file.path + ".tmp")
         try {
             file.parentFile?.mkdirs()
+            val old = states.getValue(id)
             val conn = URL(BASE_URL + source.file).openConnection() as HttpURLConnection
             conn.connectTimeout = 15_000
             conn.readTimeout = 30_000
+            if (file.exists()) {
+                // Ask the server to answer 304 Not Modified if the list hasn't changed
+                old.etag?.let { conn.setRequestProperty("If-None-Match", it) }
+                old.modified?.let { conn.setRequestProperty("If-Modified-Since", it) }
+            }
+            val etag: String?
+            val modified: String?
             try {
+                if (conn.responseCode == HttpURLConnection.HTTP_NOT_MODIFIED && file.exists()) {
+                    states.computeIfPresent(id) { _, st -> st.copy(lastSynced = System.currentTimeMillis()) }
+                    failed.remove(id)
+                    scheduleSave()
+                    return
+                }
                 if (conn.responseCode != 200) throw IOException("HTTP ${conn.responseCode}")
+                etag = conn.getHeaderField("ETag")
+                modified = conn.getHeaderField("Last-Modified")
                 conn.inputStream.use { input -> tmp.outputStream().use { input.copyTo(it) } }
             } finally {
                 conn.disconnect()
@@ -197,7 +236,9 @@ object BlocklistRepository {
             val count = tmp.useLines { lines -> lines.count { parseDomain(it) != null } }
             if (count == 0) throw IOException("List is empty")
             if (!tmp.renameTo(file)) throw IOException("Could not save list")
-            states.computeIfPresent(id) { _, st -> ListState(st.isEnabled, System.currentTimeMillis(), count) }
+            states.computeIfPresent(id) { _, st ->
+                st.copy(lastSynced = System.currentTimeMillis(), domainCount = count, etag = etag, modified = modified)
+            }
             failed.remove(id)
             scheduleSave()
         } catch (_: Exception) {
@@ -240,8 +281,12 @@ object BlocklistRepository {
         init(context)
         val d = domain.lowercase().trimEnd('.')
         allowed.add(d)
-        domainBlocked.remove(d)
-        domainApps.remove(d)
+        synchronized(pendingLock) {
+            domainBlocked.remove(d)
+            domainApps.remove(d)
+            pendingDomains.keys.removeAll { it.second == d }
+        }
+        saveExecutor.execute { safely { stats.deleteDomain(d) } }
         scheduleSave()
     }
 
@@ -257,12 +302,19 @@ object BlocklistRepository {
     fun recordBlocked(context: Context, domain: String, listIds: List<String>, app: String?) {
         init(context)
         val d = domain.lowercase().trimEnd('.')
-        for (id in listIds) listBlocked[id]?.incrementAndGet()
-        domainBlocked.computeIfAbsent(d) { AtomicLong() }.incrementAndGet()
-        if (app != null) {
-            domainApps.computeIfAbsent(d) { ConcurrentHashMap() }.computeIfAbsent(app) { AtomicLong() }.incrementAndGet()
+        val day = today()
+        synchronized(pendingLock) {
+            for (id in listIds) {
+                listBlocked[id]?.incrementAndGet()
+                pendingLists.merge(day to id, 1L, Long::plus)
+            }
+            domainBlocked.computeIfAbsent(d) { AtomicLong() }.incrementAndGet()
+            if (app != null) {
+                domainApps.computeIfAbsent(d) { ConcurrentHashMap() }.computeIfAbsent(app) { AtomicLong() }.incrementAndGet()
+            }
+            pendingDomains.merge(Triple(day, d, app.orEmpty()), 1L, Long::plus)
         }
-        scheduleSave()
+        scheduleFlush()
     }
 
     /** Apps that looked up this domain while it was blocked, most frequent first. */
@@ -287,10 +339,30 @@ object BlocklistRepository {
 
     fun clearStats(context: Context) {
         init(context)
+        synchronized(pendingLock) {
+            pendingDomains.clear()
+            pendingLists.clear()
+            domainBlocked.clear()
+            domainApps.clear()
+            listBlocked.values.forEach { it.set(0) }
+        }
+        saveExecutor.execute { safely { stats.clear() } }
+    }
+
+    private fun today() = LocalDate.now().toEpochDay()
+
+    /** Rebuilds the in-memory totals from [stats]. Call with [pendingLock] held, or during init. */
+    private fun loadTotals() {
         domainBlocked.clear()
         domainApps.clear()
         listBlocked.values.forEach { it.set(0) }
-        scheduleSave()
+        for (r in stats.domainTotals()) {
+            domainBlocked.computeIfAbsent(r.domain) { AtomicLong() }.addAndGet(r.count)
+            if (r.app.isNotEmpty()) {
+                domainApps.computeIfAbsent(r.domain) { ConcurrentHashMap() }.computeIfAbsent(r.app) { AtomicLong() }.addAndGet(r.count)
+            }
+        }
+        for ((id, count) in stats.listTotals()) listBlocked[id]?.set(count)
     }
 
     // ---- Persistence ----
@@ -304,6 +376,61 @@ object BlocklistRepository {
         }
     }
 
+    private fun scheduleFlush() {
+        if (flushScheduled.compareAndSet(false, true)) {
+            saveExecutor.schedule({
+                flushScheduled.set(false)
+                flushStats()
+                rollOver()
+            }, 5, TimeUnit.SECONDS)
+        }
+    }
+
+    /** Writes the pending counts to [stats]. */
+    private fun flushStats() {
+        val domains: Map<Triple<Long, String, String>, Long>
+        val lists: Map<Pair<Long, String>, Long>
+        synchronized(pendingLock) {
+            domains = pendingDomains
+            lists = pendingLists
+            pendingDomains = HashMap()
+            pendingLists = HashMap()
+        }
+        if (domains.isEmpty() && lists.isEmpty()) return
+        val rows = domains.map { (k, n) -> StatsDb.Row(k.first, k.second, k.third, n) }
+        safely { stats.add(rows, lists) }
+    }
+
+    /** On a new day, drops the oldest day from the stats and the totals. */
+    private fun rollOver() {
+        val today = today()
+        if (today == statsDay) return
+        statsDay = today
+        flushStats()
+        synchronized(pendingLock) {
+            safely {
+                stats.prune(today - KEEP_DAYS + 1)
+                loadTotals()
+            }
+            // Counts recorded while the totals were rebuilt are still pending: add them back
+            for ((k, n) in pendingDomains) {
+                domainBlocked.computeIfAbsent(k.second) { AtomicLong() }.addAndGet(n)
+                if (k.third.isNotEmpty()) {
+                    domainApps.computeIfAbsent(k.second) { ConcurrentHashMap() }.computeIfAbsent(k.third) { AtomicLong() }.addAndGet(n)
+                }
+            }
+            for ((k, n) in pendingLists) listBlocked[k.second]?.addAndGet(n)
+        }
+    }
+
+    /** Stats are best effort: a full disk or damaged database shouldn't take the blocker down. */
+    private inline fun safely(block: () -> Unit) {
+        try {
+            block()
+        } catch (_: Exception) {
+        }
+    }
+
     private fun save() {
         val lists = JSONArray()
         for (s in sources) {
@@ -313,20 +440,13 @@ object BlocklistRepository {
                 put("isEnabled", st.isEnabled)
                 put("lastSynced", st.lastSynced)
                 put("domainCount", st.domainCount)
-                put("blockedCount", listBlocked[s.id]?.get() ?: 0L)
+                st.etag?.let { put("etag", it) }
+                st.modified?.let { put("modified", it) }
             })
-        }
-        val entries = JSONObject()
-        for ((domain, count) in domainBlocked) entries.put(domain, count.get())
-        val apps = JSONObject()
-        for ((domain, counts) in domainApps) {
-            apps.put(domain, JSONObject().apply { for ((app, n) in counts) put(app, n.get()) })
         }
 
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_CONFIGS_JSON, lists.toString())
-            .putString(KEY_ENTRY_COUNTS_JSON, entries.toString())
-            .putString(KEY_DOMAIN_APPS_JSON, apps.toString())
             .putString(KEY_ALLOWED_JSON, JSONArray(allowed.sorted()).toString())
             .apply()
     }

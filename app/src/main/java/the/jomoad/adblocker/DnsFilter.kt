@@ -2,6 +2,13 @@ package the.jomoad.adblocker
 
 import android.content.Context
 import the.jomoad.adblocker.data.BlocklistRepository
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -29,7 +36,15 @@ object ActiveBlocklist {
                 if (AdBlockVpnService.running) current = loaded
                 loadError = null
             } catch (e: Throwable) {
+                // Keep filtering with what we have: the previous lists, or else the built-in one
                 loadError = "Couldn't load blocklists (${e.javaClass.simpleName})"
+                if (AdBlockVpnService.running && current == null) {
+                    current = try {
+                        LoadedBlocklist.starter(app)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
             }
         }
     }
@@ -47,9 +62,12 @@ object ActiveBlocklist {
  * Memory-compact blocklist: domains are stored as 64-bit hashes in an open-addressing table,
  * each with a bitmask of the lists that contain it. A HashMap<String, List<String>> of the
  * ~2M+ entries from the larger lists exceeds the app heap and crashes with OutOfMemoryError.
+ *
+ * The built table is also saved to a binary file, so starting the VPN doesn't have to parse
+ * the lists again, which would leave a few seconds where nothing is blocked.
  */
 class LoadedBlocklist private constructor(
-    private val listIds: List<String>,
+    private val listIds: MutableList<String>,
     private var keys: LongArray,
     private var masks: IntArray,
     private var size: Int
@@ -78,6 +96,16 @@ class LoadedBlocklist private constructor(
             if (k == 0L) return 0
             if (k == h) return masks[i]
             i = (i + 1) and m
+        }
+    }
+
+    /** Adds a list's domains (hosts, plain or AdBlock-style lines). At most 32 lists. */
+    internal fun addList(id: String, lines: Sequence<String>) {
+        val bit = 1 shl listIds.size
+        listIds.add(id)
+        for (line in lines) {
+            val domain = BlocklistRepository.parseDomain(line)
+            if (domain != null) add(hash(domain), bit)
         }
     }
 
@@ -131,37 +159,114 @@ class LoadedBlocklist private constructor(
             return if (h == 0L) 1L else h
         }
 
+        private const val CACHE_MAGIC = 0x4a4d4f42 // "JMOB"
+        private const val CACHE_VERSION = 1
+        const val STARTER_LIST_ID = "starter"
+
+        internal fun empty(capacity: Int = 1 shl 20) =
+            LoadedBlocklist(ArrayList(), LongArray(capacity), IntArray(capacity), 0)
+
+        /** The enabled, downloaded lists, from the saved table if it's up to date. */
         fun load(context: Context): LoadedBlocklist {
-            val ids = ArrayList<String>()
-            val result = LoadedBlocklist(ids, LongArray(1 shl 20), IntArray(1 shl 20), 0)
+            val files = BlocklistRepository.enabledIds(context)
+                .map { it to BlocklistRepository.listFile(context, it) }
+                .filter { (_, f) -> f.exists() && f.length() > 0L }
+            // Nothing downloaded yet: fall back to the bundled starter list
+            if (files.isEmpty()) return starter(context)
 
-            for (id in BlocklistRepository.enabledIds(context)) {
-                val file = BlocklistRepository.listFile(context, id)
-                if (!file.exists() || file.length() == 0L) continue
-                val bit = 1 shl ids.size
-                ids.add(id)
-                file.useLines { lines ->
-                    for (line in lines) {
-                        val domain = BlocklistRepository.parseDomain(line)
-                        if (domain != null) result.add(hash(domain), bit)
-                    }
-                }
+            val signature = files.joinToString("\n") { (id, f) -> "$id:${f.length()}:${f.lastModified()}" }
+            val cache = File(context.filesDir, "blocklist.bin")
+            try {
+                readCache(cache, signature)?.let { return it }
+            } catch (_: Exception) {
+                // Damaged or old format: rebuild below
             }
-
-            if (ids.isEmpty()) {
-                // Nothing downloaded yet: fall back to the bundled starter list
-                ids.add(STARTER_LIST_ID)
-                context.assets.open("blocklist.txt").bufferedReader().useLines { lines ->
-                    for (line in lines) {
-                        val domain = BlocklistRepository.parseDomain(line)
-                        if (domain != null) result.add(hash(domain), 1)
-                    }
-                }
+            val result = empty()
+            for ((id, f) in files) f.useLines { result.addList(id, it) }
+            try {
+                writeCache(cache, signature, result)
+            } catch (_: Exception) {
+                cache.delete()
             }
             return result
         }
 
-        const val STARTER_LIST_ID = "starter"
+        fun starter(context: Context): LoadedBlocklist = empty(1 shl 10).apply {
+            context.assets.open("blocklist.txt").bufferedReader().useLines { addList(STARTER_LIST_ID, it) }
+        }
+
+        /**
+         * Saves the table as [header length][header][keys][masks]. The header holds the format
+         * version, [signature] (which identifies the list files it was built from) and the list IDs.
+         */
+        internal fun writeCache(file: File, signature: String, b: LoadedBlocklist) {
+            val header = ByteArrayOutputStream()
+            DataOutputStream(header).use { out ->
+                out.writeInt(CACHE_MAGIC)
+                out.writeInt(CACHE_VERSION)
+                out.writeUTF(signature)
+                out.writeInt(b.listIds.size)
+                for (id in b.listIds) out.writeUTF(id)
+                out.writeInt(b.size)
+            }
+            val tmp = File(file.path + ".tmp")
+            RandomAccessFile(tmp, "rw").use { raf ->
+                raf.setLength(0)
+                val ch = raf.channel
+                val buf = ByteBuffer.allocate(1 shl 16)
+                buf.putInt(header.size()).put(header.toByteArray())
+                fun flushIfFull(need: Int) {
+                    if (buf.remaining() < need) {
+                        buf.flip()
+                        while (buf.hasRemaining()) ch.write(buf)
+                        buf.clear()
+                    }
+                }
+                for (k in b.keys) if (k != 0L) {
+                    flushIfFull(8)
+                    buf.putLong(k)
+                }
+                for (i in b.keys.indices) if (b.keys[i] != 0L) {
+                    flushIfFull(4)
+                    buf.putInt(b.masks[i])
+                }
+                buf.flip()
+                while (buf.hasRemaining()) ch.write(buf)
+            }
+            if (!tmp.renameTo(file)) {
+                tmp.delete()
+                throw java.io.IOException("Could not save the blocklist table")
+            }
+        }
+
+        /** The saved table, or null if there is none or it was built from other list files. */
+        internal fun readCache(file: File, signature: String): LoadedBlocklist? {
+            if (!file.exists()) return null
+            RandomAccessFile(file, "r").use { raf ->
+                val header = ByteArray(raf.readInt())
+                raf.readFully(header)
+                val ids = ArrayList<String>()
+                val size: Int
+                DataInputStream(header.inputStream()).use { input ->
+                    if (input.readInt() != CACHE_MAGIC || input.readInt() != CACHE_VERSION) return null
+                    if (input.readUTF() != signature) return null
+                    repeat(input.readInt()) { ids.add(input.readUTF()) }
+                    size = input.readInt()
+                }
+                val start = 4L + header.size
+                if (raf.length() != start + size * 12L) return null
+                val map = raf.channel.map(FileChannel.MapMode.READ_ONLY, start, size * 12L)
+                val keys = LongArray(size).also { map.asLongBuffer().get(it) }
+                map.position(size * 8)
+                val masks = IntArray(size).also { map.asIntBuffer().get(it) }
+
+                // Same load factor as add(), so the table doesn't have to grow
+                var capacity = 1 shl 10
+                while (size * 10L > capacity * 7L) capacity = capacity shl 1
+                val result = LoadedBlocklist(ids, LongArray(capacity), IntArray(capacity), 0)
+                for (i in 0 until size) result.add(keys[i], masks[i])
+                return result
+            }
+        }
     }
 }
-

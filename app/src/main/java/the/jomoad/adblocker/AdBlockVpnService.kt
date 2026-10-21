@@ -15,13 +15,15 @@ import the.jomoad.adblocker.data.AppSettings.Toggle
 import the.jomoad.adblocker.data.BlocklistRepository
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * DNS-only VPN: routes the VPN's DNS server (and optionally well-known public DNS servers) into a
@@ -43,6 +45,12 @@ class AdBlockVpnService : VpnService() {
         private const val VPN_DNS = "10.0.0.1"
         private const val VPN_ADDRESS6 = "fd00:6a6f:6d6f::2"
         private const val VPN_DNS6 = "fd00:6a6f:6d6f::1"
+        /** Large enough for big DNS replies (e.g. fetched over TCP) to reach the asker in one packet. */
+        private const val MTU = 9000
+        private const val MAX_UDP_REPLY = MTU - 48 // minus IPv6 + UDP headers
+
+        private const val WORKERS = 16
+        private const val QUEUE = 256
 
         private const val RETRY_DELAY_MS = 3_000L
         private const val MAX_FAILURES = 5
@@ -88,8 +96,12 @@ class AdBlockVpnService : VpnService() {
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private val pool = Executors.newFixedThreadPool(8)
+    /** Bounded, so a burst of slow lookups can't pile up; lookups beyond it are dropped and the asker retries. */
+    private val pool = ThreadPoolExecutor(
+        WORKERS, WORKERS, 30, TimeUnit.SECONDS, ArrayBlockingQueue(QUEUE), ThreadPoolExecutor.DiscardPolicy()
+    ).apply { allowCoreThreadTimeOut(true) }
     private lateinit var upstream: UpstreamDns
+    private lateinit var forwarder: Forwarder
     private var tun: ParcelFileDescriptor? = null
 
     /** Replaced on every connect, so flushing DNS also empties it. */
@@ -101,6 +113,12 @@ class AdBlockVpnService : VpnService() {
         super.onCreate()
         // Another network's resolver may answer differently (e.g. local names), so start over
         upstream = UpstreamDns(this) { cache.clear() }.also { it.start() }
+        forwarder = Forwarder({ upstream.servers }) { socket ->
+            when (socket) {
+                is DatagramSocket -> protect(socket)
+                is Socket -> protect(socket)
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -213,6 +231,7 @@ class AdBlockVpnService : VpnService() {
             .addAddress(VPN_ADDRESS, 32)
             .addDnsServer(VPN_DNS)
             .addRoute(VPN_DNS, 32)
+            .setMtu(MTU)
             .setBlocking(true)
         if (ipv6) {
             builder.addAddress(VPN_ADDRESS6, 128)
@@ -300,7 +319,7 @@ class AdBlockVpnService : VpnService() {
 
     private fun answer(packet: Ip.UdpPacket): ByteArray? {
         val query = packet.payload
-        val (name, end) = Dns.parseQuestion(query) ?: return forward(query)
+        val (name, end) = Dns.parseQuestion(query) ?: return forwarder.resolve(query)
         val blockEncrypted = AppSettings[this, Toggle.BLOCK_ENCRYPTED_DNS]
         // Firefox only turns off its own DNS-over-HTTPS on "no such domain", so never answer 0.0.0.0 here
         if (blockEncrypted && DnsBypass.isFirefoxCanary(name)) return Dns.nxdomain(query, end)
@@ -312,11 +331,15 @@ class AdBlockVpnService : VpnService() {
             return if (AppSettings[this, Toggle.NULL_ADDRESS]) Dns.nullAddress(query, end) else Dns.nxdomain(query, end)
         }
 
-        if (!AppSettings[this, Toggle.DNS_CACHE]) return forward(query)
-        val cache = cache
-        val key = Dns.cacheKey(query, name, end)
-        cache.get(key, query, end)?.let { return it }
-        return forward(query)?.also { cache.put(key, query, end, it) }
+        val reply = if (AppSettings[this, Toggle.DNS_CACHE]) {
+            val cache = cache
+            val key = Dns.cacheKey(query, name, end)
+            cache.get(key, query, end) ?: forwarder.resolve(query)?.also { cache.put(key, query, end, it) }
+        } else {
+            forwarder.resolve(query)
+        }
+        if (reply == null) return Dns.servfail(query, end)
+        return Dns.fit(query, end, reply, minOf(Dns.maxUdpSize(query, end), MAX_UDP_REPLY))
     }
 
     /** The app that sent this query (package or system name), or null if Android can't tell us. */
@@ -335,26 +358,5 @@ class AdBlockVpnService : VpnService() {
         return appNames.computeIfAbsent(uid) {
             packageManager.getPackagesForUid(uid)?.singleOrNull() ?: packageManager.getNameForUid(uid) ?: "uid $uid"
         }
-    }
-
-    /** Tries the current network's DNS servers in order, then the fallback. */
-    private fun forward(query: ByteArray): ByteArray? {
-        for (server in upstream.servers) {
-            try {
-                DatagramSocket().use { socket ->
-                    protect(socket)
-                    server.network?.bindSocket(socket)
-                    socket.soTimeout = 2000
-                    socket.send(DatagramPacket(query, query.size, server.address, 53))
-                    val resp = ByteArray(4096)
-                    val p = DatagramPacket(resp, resp.size)
-                    socket.receive(p)
-                    return resp.copyOf(p.length)
-                }
-            } catch (_: Exception) {
-                // Try the next server
-            }
-        }
-        return null
     }
 }

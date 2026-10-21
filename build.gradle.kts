@@ -1,4 +1,5 @@
 plugins {
-    id("com.android.application") version "8.13.2" apply false
-    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+    id("com.android.application") version "9.4.1" apply false
+    // AGP 9 compiles Kotlin itself; declaring the plugin here only picks the Kotlin version it uses
+    id("org.jetbrains.kotlin.android") version "2.4.20" apply false
 }

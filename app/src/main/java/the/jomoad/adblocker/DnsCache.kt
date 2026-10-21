@@ -5,8 +5,9 @@ import android.os.SystemClock
 /**
  * Remembers upstream replies until their TTL runs out, so repeated lookups skip the network.
  * Cached replies are handed out with the asker's ID and the remaining TTL.
+ * [now] is a monotonic clock in milliseconds.
  */
-class DnsCache {
+class DnsCache(private val now: () -> Long = SystemClock::elapsedRealtime) {
 
     private class Entry(val reply: ByteArray, val ttlOffsets: IntArray, val expires: Long)
 
@@ -16,7 +17,7 @@ class DnsCache {
 
     fun get(key: String, query: ByteArray, questionEnd: Int): ByteArray? {
         val e = synchronized(map) { map[key] } ?: return null
-        val left = ((e.expires - SystemClock.elapsedRealtime()) / 1000).toInt()
+        val left = ((e.expires - now()) / 1000).toInt()
         if (left <= 0) {
             synchronized(map) { map.remove(key) }
             return null
@@ -40,7 +41,7 @@ class DnsCache {
         }
         val (offsets, ttl) = Dns.ttls(reply) ?: return
         if (ttl <= 0) return
-        val expires = SystemClock.elapsedRealtime() + minOf(ttl, MAX_TTL) * 1000L
+        val expires = now() + minOf(ttl, MAX_TTL) * 1000L
         synchronized(map) { map[key] = Entry(reply, offsets, expires) }
     }
 

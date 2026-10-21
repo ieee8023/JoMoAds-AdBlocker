@@ -40,6 +40,47 @@ object Dns {
         return r
     }
 
+    /** Builds a SERVFAIL reply, so the asker fails fast instead of waiting for its timeout. */
+    fun servfail(query: ByteArray, questionEnd: Int): ByteArray {
+        val r = query.copyOfRange(0, questionEnd)
+        r[2] = (query[2].toInt() or 0x80).toByte()
+        r[3] = 0x82.toByte() // RA + RCODE 2 (server failure)
+        for (i in 6..11) r[i] = 0
+        return r
+    }
+
+    fun isTruncated(reply: ByteArray): Boolean = reply.size >= 4 && (reply[2].toInt() and 0x02) != 0
+
+    /**
+     * The largest UDP reply the asker accepts: the size in its EDNS0 (OPT) record, or 512 without
+     * one. Never less than 512.
+     */
+    fun maxUdpSize(query: ByteArray, questionEnd: Int): Int {
+        if (query.size < 12) return 512
+        val records = u16(query, 6) + u16(query, 8) + u16(query, 10)
+        var p = questionEnd
+        repeat(records) {
+            p = skipName(query, p)
+            if (p + 10 > query.size) return 512
+            if (u16(query, p) == TYPE_OPT) return maxOf(512, u16(query, p + 2))
+            p += 10 + u16(query, p + 8)
+        }
+        return 512
+    }
+
+    /**
+     * Returns [reply] if it fits in [maxSize], otherwise an empty reply with the truncated (TC)
+     * flag, which tells the asker to retry over TCP.
+     */
+    fun fit(query: ByteArray, questionEnd: Int, reply: ByteArray, maxSize: Int): ByteArray {
+        if (reply.size <= maxSize) return reply
+        val r = query.copyOfRange(0, questionEnd)
+        r[2] = (query[2].toInt() or 0x82).toByte() // QR + TC
+        r[3] = reply[3]
+        for (i in 6..11) r[i] = 0
+        return r
+    }
+
     /** Answers A with 0.0.0.0 and AAAA with ::. Other types get an empty, successful reply. */
     fun nullAddress(query: ByteArray, questionEnd: Int): ByteArray {
         val rdLength = when (u16(query, questionEnd - 4)) {
